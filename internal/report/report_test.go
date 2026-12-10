@@ -120,12 +120,12 @@ func TestLabelStates(t *testing.T) {
 		el   time.Duration
 		want string
 	}{
-		{"idle", nil, 0, "🍅"},
-		{"running", &store.Block{Kind: store.KindFocus, Status: store.StatusRunning, TargetMs: 25 * min, ProjectName: "api"}, 12*time.Minute + 34*time.Second, "▶ 12:34/25:00 api"},
-		{"paused", &store.Block{Kind: store.KindFocus, Status: store.StatusPaused, TargetMs: 25 * min, ProjectName: "api"}, 12 * time.Minute, "⏸ 12:00/25:00 api"},
-		{"overtime", &store.Block{Kind: store.KindFocus, Status: store.StatusRunning, TargetMs: 25 * min, ProjectName: "api"}, 32 * time.Minute, "⏰ 32:00/25:00 api"},
-		{"break", &store.Block{Kind: store.KindBreak, Status: store.StatusRunning, TargetMs: 5 * min}, 3 * time.Minute, "☕ 03:00/05:00"},
-		{"no target", &store.Block{Kind: store.KindFocus, Status: store.StatusRunning, ProjectName: "api"}, 12 * time.Minute, "▶ 12:00 api"},
+		{"idle", nil, 0, "\uf017"},
+		{"running", &store.Block{Kind: store.KindFocus, Status: store.StatusRunning, TargetMs: 25 * min, ProjectName: "api"}, 12*time.Minute + 34*time.Second, "\uf04b 12:34/25:00 api"},
+		{"paused", &store.Block{Kind: store.KindFocus, Status: store.StatusPaused, TargetMs: 25 * min, ProjectName: "api"}, 12 * time.Minute, "\uf04c 12:00/25:00 api"},
+		{"overtime", &store.Block{Kind: store.KindFocus, Status: store.StatusRunning, TargetMs: 25 * min, ProjectName: "api"}, 32 * time.Minute, "\uf253 32:00/25:00 api"},
+		{"break", &store.Block{Kind: store.KindBreak, Status: store.StatusRunning, TargetMs: 5 * min}, 3 * time.Minute, "\uf0f4 03:00/05:00"},
+		{"no target", &store.Block{Kind: store.KindFocus, Status: store.StatusRunning, ProjectName: "api"}, 12 * time.Minute, "\uf04b 12:00 api"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -89,8 +89,9 @@ Rules:
 
 Span duration = `end_mono - start_mono`.
 
-- While a span is open, the elapsed portion is computed against the current boot's monotonic clock, which stops while the machine sleeps. Closing a lid therefore pauses measurement with no process involved.
-- If `span.boot_id != current boot_id`, the machine rebooted between start and close: the monotonic delta is meaningless. `pd end` refuses without `--at`, and `pd end --at HH:MM` accepts a user-supplied end time. `pd discard` always works.
+- While a span is open, the elapsed portion is computed against the current boot's monotonic clock, which stops while the machine sleeps. Closing a lid therefore freezes measurement with no process involved.
+- Every span also stores `start_boot` from `CLOCK_BOOTTIME`, which keeps advancing while the machine sleeps. On the first read after resume, a boot-time delta larger than the monotonic delta proves a suspend happened. The monotonic reading still points at the suspend instant, so the open span closes there and the block becomes **Paused** (ADR-0006). All entry points reconcile in the order suspend → pause → target.
+- If `span.boot_id != current boot_id`, the machine rebooted between start and close: the monotonic delta is meaningless. Reads record a throttled `last_seen`; on startup an orphaned block is closed there (ADR-0008). `pd end` refuses without `--at`, and `pd end --at HH:MM` accepts a user-supplied end time. `pd discard` always works.
 - Placement in wall time comes from `start_wall` only. Day attribution uses the local date of the block's first span (ADR-0005).
 
 ## 5. CLI
@@ -119,12 +120,14 @@ Output conventions: `h:mm` for durations, `hh:mm:ss` while a block runs. Exit `0
 `pd status --label` renders from `config.toml` icons:
 
 ```
-idle      🍅
-running   ▶ 12:34/25:00 api
-paused    ⏸ 12:34/25:00 api
-overtime  ⏰ 32:10/25:00 api
-break     ☕ 03:12/05:00
+idle      \uf017 1:40            clock + today's total
+running   \uf04b 12:34/25:00 api  play
+paused    \uf04c 12:34/25:00 api  pause
+overtime  \uf253 32:10/25:00 api  hourglass-end
+break     \uf0f4 03:12/05:00      coffee
 ```
+
+The idle label is never empty: it carries today's focus total, so the module cannot collapse. Every default icon must be covered by the Nerd Font family the bar loads; the v1 emoji defaults were not, which is why the module vanished at session end (see §14).
 
 ## 6. Notifications
 
@@ -139,6 +142,10 @@ The timer repeats the global `--db` and `--config` flags so the notify hook open
 
 `pd notify` is idempotent and self-correcting: if the block is no longer active it does nothing; if the Target has not actually been reached it reschedules for the remainder; if it has, it notifies once.
 
+The Target is a boundary, not a notice. When it is reached the block ends at exactly `start_mono + target` and the next one starts: focus → break → focus → break, on the same project, until the user stops it (ADR-0007). The transition is reconciled by any read — Polybar's poll, the TUI, a command — so a late timer cannot leave the cycle stuck. `auto_advance = false` restores v1: notify, keep running, count Overtime. Nothing auto-starts from idle.
+
+An auto-started block does not fire the `start` event: the target notice of the block that just ended is the only announcement. A zero `target` or `break_target` stops the cycle instead of opening a block that could never advance.
+
 Events, all enabled by default except pause/resume:
 
 | Event | Title | Body |
@@ -146,6 +153,8 @@ Events, all enabled by default except pause/resume:
 | start | `Focus block started` | `api · 25m` |
 | target | `Focus block complete` | `api · 25m` |
 | break target | `Break over` | `5m` |
+| suspended | `Paused during suspend` | `api · 12:34` |
+| recovered | `Recovered after reboot` | `api · 10m` |
 | pause / resume | off by default | — |
 
 Delivery is `notify-send -a Projectdoro` unless `notify.command` is set, in which case it is executed with `title` and `body` as arguments — that is how you add sound without changing the binary.
@@ -162,7 +171,7 @@ click-right = pd end
 click-middle = pd start --pick
 ```
 
-`interval` rather than `tail` because nothing pushes events (ADR-0002). Ship this block as documentation; never edit the user's Polybar config.
+`interval` rather than `tail` because nothing pushes events (ADR-0002). The module stays visible in every state — idle included — and its icons must exist in the bar's loaded fonts, otherwise the label renders at zero width and the widget looks gone. Ship this block as documentation; never edit the user's Polybar config.
 
 ## 8. Grid
 
@@ -190,7 +199,7 @@ Bubbletea + lipgloss, invoked as `pd tui`, read-only.
 ←/→ window by one day   q quit   r refresh
 ```
 
-Header shows the active block exactly as `--label` does. The window defaults to 14 days and shifts without leaving the process. No key starts, stops or edits anything.
+Header shows the active block exactly as `--label` does, with a clock that ticks once a second. The tick is interpolated locally from the span start rather than re-reading the database; the database is read only on refresh. The window defaults to 14 days and shifts without leaving the process. No key starts, stops or edits anything.
 
 ## 10. Configuration
 
@@ -199,29 +208,33 @@ Header shows the active block exactly as `--label` does. The window defaults to 
 ```toml
 target          = 25      # minutes, 0 disables notifications
 break_target    = 5
+auto_advance    = true    # false = v1: notify and run in overtime
 grid_days       = 14
 db_path         = ""      # empty = XDG default
 picker          = "rofi -dmenu -p project"
 
 [notify]
 enabled = true
-events  = ["start", "target"]   # add "pause", "resume"
+events  = ["start", "target", "suspend", "recover"]   # add "pause", "resume"
 command = ""                    # empty = notify-send
 
 [icons]
-idle    = "🍅"
-running = "▶"
-paused  = "⏸"
-overtime = "⏰"
-break   = "☕"
+idle     = "\uf017"   # clock, followed by today's total
+running  = "\uf04b"   # play
+paused   = "\uf04c"   # pause
+overtime = "\uf253"   # hourglass-end
+break    = "\uf0f4"   # coffee
 ```
+
+Icons are Nerd Font glyphs in the private-use range, verified present in both fonts the bar loads. Emoji live in a different font and render as nothing.
 
 ## 11. Failure cases
 
 | Situation | Behaviour |
 | --- | --- |
 | `pd start` while a block is active | Print the active block and refuse. Never auto-close. |
-| Lid closed for 16 h, then `pd end` | Duration is measured correctly; the suspended hours were never counted. |
+| Lid closed for 16 h | Block comes back Paused at the suspend instant; nothing accrued for the sleep. |
+| Rebooted mid-block | On startup the orphan is closed at `last_seen`; `pd end --at` can correct it. |
 | Rebooted mid-block, then `pd end` | Refuse, demand `--at`, offer `pd discard`. |
 | `pd break` while a Focus Block runs | Refuse, print `pd end` then `pd break`. |
 | Target timer fires late | `pd notify` checks real elapsed time; notifies once if due, reschedules if not. |
@@ -234,9 +247,9 @@ Go module, single static binary, `modernc.org/sqlite` (no cgo), `google/uuid` (v
 
 Testing: `internal/clock` is fakeable so pause/resume/suspend/reboot are all table tests; duration math and grid formatting get golden tests; no test shells out to `systemd-run` or `notify-send` — those sit behind an interface.
 
-## 13. Deferred to v2
+## 13. Deferred to v2+
 
-Sync protocol and mobile client; TUI controls; editing history; per-project targets; weekly rollups; pomodoro presets.
+Sync protocol and mobile client; TUI controls; editing history; per-project targets; weekly rollups; pomodoro presets; choosing a different project mid-cycle.
 
 ## 14. Runtime findings
 
@@ -244,4 +257,12 @@ Verified on 2026-12-08:
 
 - **Notification timers work end to end** — a block with a 1-minute Target produced its completion notification through `systemd-run --user` → `pd notify` → configured command.
 - **User timers on this machine fire late, tens of seconds late** (a 5-second timer fired after ~29 seconds). At a 25-minute Target this is noise, and it is exactly why `pd notify` checks real elapsed time instead of assuming the timer was punctual.
-- **Still unverified:** that `CLOCK_MONOTONIC` excludes suspend on this specific laptop. Test with a short block, close the lid for two minutes, reopen, and run `pd status` — the elapsed time must not jump.
+
+Verified on 2026-12-09:
+
+- **`CLOCK_MONOTONIC` excludes suspend on this laptop.** A block spanning a suspend had `wall = 237 s` and `mono = 119 s`; the journal shows suspend 15:26:34 → resume 15:28:35, a 121 s gap. ADR-0004 holds.
+- **The v1 idle icon was invisible.** The default `🍅` (U+1F345) exists in neither `JetBrainsMono Nerd Font` nor `FiraCode Nerd Font`, the bar's only loaded fonts, so the module rendered at zero width and looked gone. All default icons are now covered Nerd Font glyphs.
+- **`CLOCK_BOOTTIME` (clock id 7) is available** and keeps advancing through suspend, which is what makes ADR-0006 possible without a hook or a daemon. On this machine boot time already runs about 118 s ahead of monotonic from earlier sleeps.
+- **Suspend detection is implemented and unit-tested** against the fake clock; a real lid close has not been observed since the change. That test — start a block, close the lid for two minutes, reopen, see `paused` — is still the one that matters.
+- **The cycle was exercised end to end with the real binary** by moving a temp database's open span backwards: a 1-minute focus cut to exactly 60 s and opened a 5-minute break; that break cut to exactly 300 s and reopened the same project's focus. No gap between blocks, no overtime recorded.
+- **Orphan recovery was exercised with the real binary** by rewriting a temp database's open span to a different `boot_id` and a `last_seen` ten minutes after its start: the next `pd status` closed it at exactly ten minutes and went idle; a later `pd start` recovered a fresh orphan before opening its own block. A real unclean reboot is still untested, and `pd status` now writes once every thirty seconds.

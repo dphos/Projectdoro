@@ -76,6 +76,129 @@ func TestSuspendDoesNotCountAsWork(t *testing.T) {
 	}
 }
 
+func TestSuspendGapReportsOnlyTheSleep(t *testing.T) {
+	st, clk := open(t)
+	b, err := st.StartBlock(store.KindFocus, "api", 0, clk)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	clk.Advance(10 * time.Minute)
+	clk.Suspend(16 * time.Hour)
+	clk.Advance(2 * time.Second)
+
+	gap, err := st.SuspendGap(b.ID, clk)
+	if err != nil {
+		t.Fatalf("gap: %v", err)
+	}
+	if gap != 16*time.Hour {
+		t.Errorf("gap = %v, want exactly the 16h sleep", gap)
+	}
+
+	// A span from another boot is not a suspend; it is a reboot, and the
+	// reboot path owns it.
+	clk.Reboot("boot-2")
+	if gap, err := st.SuspendGap(b.ID, clk); err != nil || gap != 0 {
+		t.Errorf("gap after reboot = %v, %v; want 0", gap, err)
+	}
+}
+
+func TestAdvanceToTargetCutsExactlyAndOpensNext(t *testing.T) {
+	st, clk := open(t)
+	b, err := st.StartBlock(store.KindFocus, "api", (25 * time.Minute).Milliseconds(), clk)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	clk.Advance(30 * time.Minute) // the poll was late
+
+	next := &store.NextBlock{Kind: store.KindBreak, TargetMs: (5 * time.Minute).Milliseconds()}
+	nb, err := st.AdvanceToTarget(b.ID, b.TargetMs, next, clk)
+	if err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+
+	if got, want := elapsed(t, st, clk, b.ID), 25*time.Minute; got != want {
+		t.Errorf("ended duration = %v, want exactly %v (no overtime)", got, want)
+	}
+	if nb == nil || nb.Kind != store.KindBreak || nb.TargetMs != (5*time.Minute).Milliseconds() {
+		t.Fatalf("next = %+v, want a 5m break", nb)
+	}
+	if want := b.StartedAt.Add(25 * time.Minute); !nb.StartedAt.Equal(want) {
+		t.Errorf("next started at %v, want %v (the exact cut)", nb.StartedAt, want)
+	}
+	active, err := st.ActiveBlock()
+	if err != nil || active == nil || active.ID != nb.ID {
+		t.Fatalf("active = %+v, %v; want the new break", active, err)
+	}
+}
+
+func TestAdvanceToTargetRefusesBeforeTheBoundary(t *testing.T) {
+	st, clk := open(t)
+	b, err := st.StartBlock(store.KindFocus, "api", (25 * time.Minute).Milliseconds(), clk)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	clk.Advance(10 * time.Minute)
+
+	if _, err := st.AdvanceToTarget(b.ID, b.TargetMs, nil, clk); !errors.Is(err, store.ErrTargetNotReached) {
+		t.Fatalf("advance early = %v, want ErrTargetNotReached", err)
+	}
+	if active, _ := st.ActiveBlock(); active == nil || active.ID != b.ID {
+		t.Fatal("an early advance must leave the block running")
+	}
+}
+
+func TestProjectBeforeBlockHandsTheCycleBack(t *testing.T) {
+	st, clk := open(t)
+	focus, err := st.StartBlock(store.KindFocus, "api", 0, clk)
+	if err != nil {
+		t.Fatalf("start focus: %v", err)
+	}
+	clk.Advance(time.Minute)
+	if err := st.End(focus.ID, nil, clk); err != nil {
+		t.Fatalf("end focus: %v", err)
+	}
+	brk, err := st.StartBlock(store.KindBreak, "", 0, clk)
+	if err != nil {
+		t.Fatalf("start break: %v", err)
+	}
+
+	p, ok, err := st.ProjectBeforeBlock(brk.ID, brk.StartedAt)
+	if err != nil || !ok || p.Name != "api" {
+		t.Fatalf("project before break = %+v, %t, %v; want api", p, ok, err)
+	}
+}
+
+func TestHeartbeatTracksLastSeenAndThrottles(t *testing.T) {
+	st, clk := open(t)
+	b, err := st.StartBlock(store.KindFocus, "api", 0, clk)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	born := clk.Now()
+
+	sp, err := st.OpenSpan(b.ID)
+	if err != nil || sp == nil || sp.LastSeen == nil || !sp.LastSeen.Equal(born) {
+		t.Fatalf("open span = %+v, %v; want last_seen at birth", sp, err)
+	}
+
+	clk.Advance(10 * time.Second)
+	if err := st.Heartbeat(b.ID, clk.Now()); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if sp, _ := st.OpenSpan(b.ID); !sp.LastSeen.Equal(born) {
+		t.Errorf("last_seen moved inside the throttle window: %v", sp.LastSeen)
+	}
+
+	clk.Advance(31 * time.Second)
+	if err := st.Heartbeat(b.ID, clk.Now()); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if sp, _ := st.OpenSpan(b.ID); !sp.LastSeen.Equal(clk.Now()) {
+		t.Errorf("last_seen = %v, want %v", sp.LastSeen, clk.Now())
+	}
+}
+
 func TestRebootedBlockMustBeClosedExplicitly(t *testing.T) {
 	st, clk := open(t)
 	b, err := st.StartBlock(store.KindFocus, "api", (25 * time.Minute).Milliseconds(), clk)

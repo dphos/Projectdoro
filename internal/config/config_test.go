@@ -26,11 +26,24 @@ func TestDefaults(t *testing.T) {
 	if cfg.Target != 25 || cfg.BreakTarget != 5 || cfg.GridDays != 14 {
 		t.Errorf("defaults = %+v", cfg)
 	}
-	if cfg.Icons.Running != "▶" || cfg.Icons.Break != "☕" {
+	if !cfg.AutoAdvance {
+		t.Error("auto_advance should default to true")
+	}
+	if cfg.Icons.Running != "\uf04b" || cfg.Icons.Break != "\uf0f4" {
 		t.Errorf("icons = %+v", cfg.Icons)
 	}
-	if !cfg.Notify.Enabled || len(cfg.Notify.Events) != 2 {
+	if !cfg.Notify.Enabled || len(cfg.Notify.Events) != 4 {
 		t.Errorf("notify = %+v", cfg.Notify)
+	}
+}
+
+func TestAutoAdvanceCanBeTurnedOff(t *testing.T) {
+	cfg, err := config.Load(write(t, "auto_advance = false\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AutoAdvance {
+		t.Error("auto_advance = false was ignored")
 	}
 }
 
@@ -60,7 +73,7 @@ running = ">"
 	if got := cfg.Icons.Running; got != ">" {
 		t.Errorf("running icon = %q", got)
 	}
-	if got := cfg.Icons.Break; got != "☕" {
+	if got := cfg.Icons.Break; got != "\uf0f4" {
 		t.Errorf("unspecified icon should fall back to default, got %q", got)
 	}
 }

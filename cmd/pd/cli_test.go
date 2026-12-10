@@ -49,7 +49,7 @@ func TestCLILifecycle(t *testing.T) {
 	h := newCLI(t)
 
 	code, out := h.run("start", "-p", "api")
-	if code != 0 || !strings.Contains(out, "▶") || !strings.Contains(out, "api") {
+	if code != 0 || !strings.Contains(out, "\uf04b") || !strings.Contains(out, "api") {
 		t.Fatalf("start: exit %d, output %q", code, out)
 	}
 
@@ -57,7 +57,7 @@ func TestCLILifecycle(t *testing.T) {
 		t.Fatalf("second start: exit %d, output %q", code, out)
 	}
 
-	if code, out := h.run("pause"); code != 0 || !strings.Contains(out, "⏸") {
+	if code, out := h.run("pause"); code != 0 || !strings.Contains(out, "\uf04c") {
 		t.Fatalf("pause: exit %d, output %q", code, out)
 	}
 
@@ -69,7 +69,7 @@ func TestCLILifecycle(t *testing.T) {
 		t.Fatalf("end: exit %d, output %q", code, out)
 	}
 
-	if code, out := h.run("break"); code != 0 || !strings.Contains(out, "☕") {
+	if code, out := h.run("break"); code != 0 || !strings.Contains(out, "\uf0f4") {
 		t.Fatalf("break: exit %d, output %q", code, out)
 	}
 	if code, _ := h.run("end"); code != 0 {
@@ -95,7 +95,7 @@ func TestCLIReportAndStatus(t *testing.T) {
 	if code, out := h.run("status"); code != 0 || !strings.Contains(out, "idle") {
 		t.Fatalf("status: exit %d, output %q", code, out)
 	}
-	if code, out := h.run("status", "--label"); code != 0 || !strings.Contains(out, "🍅") {
+	if code, out := h.run("status", "--label"); code != 0 || !strings.Contains(out, "\uf017") || !strings.Contains(out, "0:00") {
 		t.Fatalf("status --label: exit %d, output %q", code, out)
 	}
 }

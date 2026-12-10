@@ -52,6 +52,9 @@ func tick() tea.Cmd {
 }
 
 func (m Model) refresh() tea.Msg {
+	if _, err := m.app.Reconcile(); err != nil {
+		return err
+	}
 	g, err := m.app.GridEnding(m.days, m.app.Clock.Now().AddDate(0, 0, -m.offset))
 	if err != nil {
 		return err
@@ -69,6 +72,10 @@ type refreshedMsg struct {
 }
 
 func (m *Model) reload() {
+	if _, err := m.app.Reconcile(); err != nil {
+		m.err = err
+		return
+	}
 	if g, err := m.app.GridEnding(m.days, m.app.Clock.Now().AddDate(0, 0, -m.offset)); err == nil {
 		m.grid = g
 	} else {

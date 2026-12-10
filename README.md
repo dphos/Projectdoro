@@ -64,21 +64,22 @@ variables, which beat the file. Check what is in effect with `pd config`.
 ```toml
 target       = 25
 break_target = 5
+auto_advance = true                     # false = notify and run in overtime
 grid_days    = 14
 db_path      = ""                       # empty = XDG default
 picker       = "rofi -dmenu -p project"
 
 [notify]
 enabled = true
-events  = ["start", "target"]           # add "pause", "resume"
+events  = ["start", "target", "suspend", "recover"]   # add "pause", "resume"
 command = ""                            # empty = notify-send; gets title and body as arguments
 
 [icons]
-idle     = "🍅"
-running  = "▶"
-paused   = "⏸"
-overtime = "⏰"
-break    = "☕"
+idle     = "\uf017"   # clock, followed by today's total
+running  = "\uf04b"
+paused   = "\uf04c"
+overtime = "\uf253"
+break    = "\uf0f4"
 ```
 
 ## Behaviour worth knowing
@@ -86,8 +87,8 @@ break    = "☕"
 - **Paused time is not work.** Duration is the sum of measured spans.
 - **A closed lid is not work.** Spans are measured on the monotonic clock, which
   does not advance during suspend.
-- **A reboot is unmeasurable.** `pd end` then asks for `pd end --at HH:MM`
-  instead of inventing an end time.
+- **A reboot is not work.** A block orphaned by an unclean shutdown is closed at
+  the last heartbeat a read left behind; `pd end --at HH:MM` can correct it.
 - **Nothing is backfilled.** There is no manual entry: the grid is what was
   actually measured.
 - **One block at a time.** Starting a second one is refused, not silently

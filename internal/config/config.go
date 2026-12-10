@@ -35,6 +35,7 @@ type Notify struct {
 type Config struct {
 	Target      int    `toml:"target"`       // minutes, 0 disables the target
 	BreakTarget int    `toml:"break_target"` // minutes
+	AutoAdvance bool   `toml:"auto_advance"` // advance the cycle at each target
 	GridDays    int    `toml:"grid_days"`
 	DBPath      string `toml:"db_path"`
 	Picker      string `toml:"picker"`
@@ -49,18 +50,21 @@ func Default() Config {
 	return Config{
 		Target:      25,
 		BreakTarget: 5,
+		AutoAdvance: true,
 		GridDays:    14,
 		Picker:      "rofi -dmenu -p project",
 		Notify: Notify{
 			Enabled: true,
-			Events:  []string{"start", "target"},
+			Events:  []string{"start", "target", "suspend", "recover"},
 		},
 		Icons: Icons{
-			Idle:     "🍅",
-			Running:  "▶",
-			Paused:   "⏸",
-			Overtime: "⏰",
-			Break:    "☕",
+			// Nerd Font glyphs: the bar's fonts cover these, unlike emoji,
+			// which render as nothing and collapse the module to zero width.
+			Idle:     "\uf017", // clock
+			Running:  "\uf04b", // play
+			Paused:   "\uf04c", // pause
+			Overtime: "\uf253", // hourglass-end
+			Break:    "\uf0f4", // coffee
 		},
 	}
 }

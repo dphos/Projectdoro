@@ -137,6 +137,21 @@ func HM(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", m/60, m%60)
 }
 
+// HMZero is HM for a total that must stay visible: a day with no work yet
+// reads "0:00" instead of a dot.
+func HMZero(d time.Duration) string {
+	if d < time.Minute {
+		return "0:00"
+	}
+	return HM(d)
+}
+
+// IdleLabel renders the label when no block is active. It always carries
+// today's focus total so the module can never collapse to zero width.
+func IdleLabel(cfg config.Config, today time.Duration) string {
+	return cfg.Icons.Idle + " " + HMZero(today)
+}
+
 // Clock formats elapsed and target times as mm:ss, or h:mm:ss past an hour.
 func Clock(d time.Duration) string {
 	if d < 0 {

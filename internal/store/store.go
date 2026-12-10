@@ -34,18 +34,19 @@ const (
 )
 
 var (
-	ErrProjectNotFound = errors.New("project not found")
-	ErrProjectArchived = errors.New("project is archived")
-	ErrProjectExists   = errors.New("project already exists")
-	ErrBlockActive     = errors.New("a block is already active")
-	ErrNoActiveBlock   = errors.New("no active block")
-	ErrBlockNotFound   = errors.New("block not found")
-	ErrNotRunning      = errors.New("block is not running")
-	ErrNotPaused       = errors.New("block is not paused")
-	ErrBootMismatch    = errors.New("machine rebooted while the block was running; end time cannot be measured")
-	ErrInvalidDuration = errors.New("invalid duration")
-	ErrEmptyName       = errors.New("project name must not be empty")
-	ErrNameTooLong     = errors.New("project name must be at most 64 characters")
+	ErrProjectNotFound  = errors.New("project not found")
+	ErrProjectArchived  = errors.New("project is archived")
+	ErrProjectExists    = errors.New("project already exists")
+	ErrBlockActive      = errors.New("a block is already active")
+	ErrNoActiveBlock    = errors.New("no active block")
+	ErrBlockNotFound    = errors.New("block not found")
+	ErrNotRunning       = errors.New("block is not running")
+	ErrNotPaused        = errors.New("block is not paused")
+	ErrBootMismatch     = errors.New("machine rebooted while the block was running; end time cannot be measured")
+	ErrTargetNotReached = errors.New("the target has not been reached yet")
+	ErrInvalidDuration  = errors.New("invalid duration")
+	ErrEmptyName        = errors.New("project name must not be empty")
+	ErrNameTooLong      = errors.New("project name must be at most 64 characters")
 )
 
 // Project is the thing time is attributed to.
@@ -102,6 +103,15 @@ type Block struct {
 
 // IsBreak reports whether the block is a break.
 func (b Block) IsBreak() bool { return b.Kind == KindBreak }
+
+// NextBlock describes the block a cycle transition should open. A nil NextBlock
+// stops the cycle at idle.
+type NextBlock struct {
+	Kind        string
+	ProjectID   string // required for a focus block
+	ProjectName string
+	TargetMs    int64
+}
 
 // BlockData is a block with its spans, for reporting.
 type BlockData struct {
@@ -168,6 +178,25 @@ CREATE INDEX IF NOT EXISTS idx_spans_block ON spans(block_id);
 CREATE INDEX IF NOT EXISTS idx_blocks_status ON blocks(status) WHERE deleted_at IS NULL;
 `
 
+// schemaV2 adds boot time to spans. CLOCK_BOOTTIME keeps advancing through a
+// suspend, so the difference from the monotonic reading reveals the sleep
+// (ADR-0006). Spans written before this migration have no start_boot and are
+// never checked for a suspend.
+const schemaV2 = `
+ALTER TABLE spans ADD COLUMN start_boot INTEGER;
+ALTER TABLE spans ADD COLUMN end_boot INTEGER;
+`
+
+// schemaV3 records the last time a read observed an open span. It bounds how
+// much work an unclean shutdown can lose: the orphan is closed there
+// (ADR-0008). Spans written before this migration fall back to their start.
+const schemaV3 = `
+ALTER TABLE spans ADD COLUMN last_seen_wall INTEGER;
+`
+
+// heartbeatEvery is how often a read refreshes an open span's last_seen.
+const heartbeatEvery = 30 * time.Second
+
 // Open opens (creating if needed) the database at path.
 func Open(path string) (*Store, error) {
 	if path == "" {
@@ -200,13 +229,25 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version >= 1 {
-		return nil
+	if version < 1 {
+		if _, err := s.db.Exec(schema); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+		version = 1
 	}
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("migrate: %w", err)
+	if version < 2 {
+		if _, err := s.db.Exec(schemaV2); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+		version = 2
 	}
-	if _, err := s.db.Exec("PRAGMA user_version = 1"); err != nil {
+	if version < 3 {
+		if _, err := s.db.Exec(schemaV3); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+		version = 3
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", version)); err != nil {
 		return err
 	}
 	return nil
@@ -500,12 +541,19 @@ func ensureProjectTx(tx *sql.Tx, name string) (id string, archived bool, display
 }
 
 func openSpanTx(tx *sql.Tx, blockID string, now time.Time, clk clock.Clock) error {
+	return openSpanAtTx(tx, blockID, now, clk.Mono(), clk.Boottime(), clk.BootID())
+}
+
+func openSpanAtTx(tx *sql.Tx, blockID string, startWall time.Time, startMono, startBoot int64, bootID string) error {
 	id, err := newID()
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO spans (id, block_id, start_wall, start_mono, boot_id, updated_at)
-		VALUES (?,?,?,?,?,?)`, id, blockID, now.UnixMilli(), clk.Mono(), clk.BootID(), now.UnixMilli())
+	_, err = tx.Exec(`INSERT INTO spans
+		(id, block_id, start_wall, start_mono, start_boot, boot_id, last_seen_wall, updated_at)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		id, blockID, startWall.UnixMilli(), startMono, startBoot, bootID,
+		startWall.UnixMilli(), startWall.UnixMilli())
 	return err
 }
 
@@ -565,6 +613,137 @@ func (s *Store) End(id string, at *time.Time, clk clock.Clock) error {
 	})
 }
 
+// AdvanceToTarget ends a running block exactly at its target boundary and, when
+// next is not nil, opens the following block in the same transaction. The cut
+// is computed from the open span's monotonic start, so a transition applied
+// late still books no overtime (ADR-0007). It returns ErrTargetNotReached when
+// the clock has not yet crossed the boundary.
+func (s *Store) AdvanceToTarget(id string, targetMs int64, next *NextBlock, clk clock.Clock) (*Block, error) {
+	var out *Block
+	err := s.tx(func(tx *sql.Tx) error {
+		status, err := blockStatus(tx, id)
+		if err != nil {
+			return err
+		}
+		if status != StatusRunning {
+			return ErrNotRunning
+		}
+
+		var (
+			spanID    string
+			startWall int64
+			startMono int64
+			startBoot sql.NullInt64
+			bootID    string
+		)
+		err = tx.QueryRow(`SELECT id, start_wall, start_mono, start_boot, boot_id FROM spans
+			WHERE block_id = ? AND end_mono IS NULL ORDER BY start_wall DESC LIMIT 1`, id).
+			Scan(&spanID, &startWall, &startMono, &startBoot, &bootID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoActiveBlock
+		}
+		if err != nil {
+			return err
+		}
+		if bootID != clk.BootID() {
+			return ErrBootMismatch
+		}
+
+		var closed int64
+		if err := tx.QueryRow(`SELECT COALESCE(SUM(end_mono - start_mono),0) FROM spans
+			WHERE block_id = ? AND end_mono IS NOT NULL`, id).Scan(&closed); err != nil {
+			return err
+		}
+
+		remaining := targetMs*int64(time.Millisecond) - closed
+		if remaining < 0 {
+			remaining = 0
+		}
+		cutMono := startMono + remaining
+		nowMono := clk.Mono()
+		if cutMono > nowMono {
+			return ErrTargetNotReached
+		}
+
+		cutWall := time.UnixMilli(startWall).Add(time.Duration(remaining))
+		cutBoot := clk.Boottime() - (nowMono - cutMono)
+		if startBoot.Valid {
+			cutBoot = startBoot.Int64 + remaining
+		}
+
+		if _, err := tx.Exec(`UPDATE spans SET end_wall = ?, end_mono = ?, end_boot = ?, updated_at = ?
+			WHERE id = ?`, cutWall.UnixMilli(), cutMono, cutBoot, time.Now().UnixMilli(), spanID); err != nil {
+			return err
+		}
+		if err := setStatus(tx, id, StatusEnded, &cutWall); err != nil {
+			return err
+		}
+
+		if next == nil {
+			return nil
+		}
+		b, err := startNextTx(tx, next, cutWall, cutMono, cutBoot, clk)
+		if err != nil {
+			return err
+		}
+		out = b
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// startNextTx opens a block at an explicit instant, so the cycle has no gap.
+func startNextTx(tx *sql.Tx, n *NextBlock, startWall time.Time, startMono, startBoot int64, clk clock.Clock) (*Block, error) {
+	blockID, err := newID()
+	if err != nil {
+		return nil, err
+	}
+	var projectID any
+	if n.Kind == KindFocus {
+		if n.ProjectID == "" {
+			return nil, ErrProjectNotFound
+		}
+		projectID = n.ProjectID
+	}
+	nowMs := startWall.UnixMilli()
+	if _, err := tx.Exec(`INSERT INTO blocks
+		(id, project_id, kind, target_ms, status, started_at, updated_at)
+		VALUES (?,?,?,?,?,?,?)`,
+		blockID, projectID, n.Kind, n.TargetMs, StatusRunning, nowMs, nowMs); err != nil {
+		return nil, err
+	}
+	if err := openSpanAtTx(tx, blockID, startWall, startMono, startBoot, clk.BootID()); err != nil {
+		return nil, err
+	}
+	b := &Block{
+		ID: blockID, Kind: n.Kind, TargetMs: n.TargetMs, Status: StatusRunning,
+		StartedAt: startWall, ProjectName: n.ProjectName,
+	}
+	if id, ok := projectID.(string); ok {
+		b.ProjectID = id
+	}
+	return b, nil
+}
+
+// ProjectBeforeBlock returns the focus project that precedes a block, so a
+// break can hand the cycle back to the work it interrupted.
+func (s *Store) ProjectBeforeBlock(blockID string, at time.Time) (Project, bool, error) {
+	var p Project
+	err := s.db.QueryRow(`SELECT p.id, p.name FROM blocks b JOIN projects p ON p.id = b.project_id
+		WHERE b.kind = 'focus' AND b.deleted_at IS NULL AND b.id != ? AND b.started_at <= ?
+		ORDER BY b.started_at DESC LIMIT 1`, blockID, at.UnixMilli()).Scan(&p.ID, &p.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Project{}, false, nil
+	}
+	if err != nil {
+		return Project{}, false, err
+	}
+	return p, true, nil
+}
+
 // Discard soft-deletes a block. Rows are never physically removed so a future
 // syncing device cannot resurrect them.
 func (s *Store) Discard(id string) error {
@@ -617,11 +796,12 @@ func closeSpanTx(tx *sql.Tx, blockID string, at *time.Time, clk clock.Clock) err
 		spanID    string
 		startWall int64
 		startMono int64
+		startBoot sql.NullInt64
 		bootID    string
 	)
-	err := tx.QueryRow(`SELECT id, start_wall, start_mono, boot_id FROM spans
+	err := tx.QueryRow(`SELECT id, start_wall, start_mono, start_boot, boot_id FROM spans
 		WHERE block_id = ? AND end_mono IS NULL ORDER BY start_wall DESC LIMIT 1`, blockID).
-		Scan(&spanID, &startWall, &startMono, &bootID)
+		Scan(&spanID, &startWall, &startMono, &startBoot, &bootID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -630,7 +810,7 @@ func closeSpanTx(tx *sql.Tx, blockID string, at *time.Time, clk clock.Clock) err
 	}
 
 	var endWall time.Time
-	var endMono int64
+	var endMono, endBoot int64
 	switch {
 	case at != nil:
 		endWall = at.UTC()
@@ -639,18 +819,95 @@ func closeSpanTx(tx *sql.Tx, blockID string, at *time.Time, clk clock.Clock) err
 			return ErrInvalidDuration
 		}
 		endMono = startMono + declared.Nanoseconds()
+		if startBoot.Valid {
+			endBoot = startBoot.Int64 + declared.Nanoseconds()
+		}
 	case bootID != clk.BootID():
 		return ErrBootMismatch
 	default:
 		endWall = clk.Now()
 		endMono = clk.Mono()
+		endBoot = clk.Boottime()
 		if endMono < startMono {
 			return ErrInvalidDuration
 		}
 	}
 
-	_, err = tx.Exec(`UPDATE spans SET end_wall = ?, end_mono = ?, updated_at = ? WHERE id = ?`,
-		endWall.UnixMilli(), endMono, time.Now().UnixMilli(), spanID)
+	_, err = tx.Exec(`UPDATE spans SET end_wall = ?, end_mono = ?, end_boot = ?, updated_at = ? WHERE id = ?`,
+		endWall.UnixMilli(), endMono, endBoot, time.Now().UnixMilli(), spanID)
+	return err
+}
+
+// SuspendGap reports how long the machine slept inside the block's open span.
+// Monotonic time stops while suspended and boot time does not, so the
+// difference between their advances is the sleep (ADR-0006). It returns zero
+// for a block without an open span, a span from another boot, or a span
+// written before boot time was recorded.
+func (s *Store) SuspendGap(blockID string, clk clock.Clock) (time.Duration, error) {
+	var startMono int64
+	var startBoot sql.NullInt64
+	var bootID string
+	err := s.db.QueryRow(`SELECT start_mono, start_boot, boot_id FROM spans
+		WHERE block_id = ? AND end_mono IS NULL ORDER BY start_wall DESC LIMIT 1`, blockID).
+		Scan(&startMono, &startBoot, &bootID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	// No boot reading (a span from before the migration) or another boot
+	// (a reboot, not a sleep) means no suspend to report.
+	if bootID != clk.BootID() || !startBoot.Valid {
+		return 0, nil
+	}
+	awake := clk.Mono() - startMono
+	slept := clk.Boottime() - startBoot.Int64 - awake
+	if slept <= 0 {
+		return 0, nil
+	}
+	return time.Duration(slept), nil
+}
+
+// OpenSpan is the single span a running block has open.
+type OpenSpan struct {
+	BootID    string
+	StartWall time.Time
+	LastSeen  *time.Time // nil for a span written before schema v3
+}
+
+// OpenSpan returns the block's open span, or nil when the block is paused or
+// has no spans.
+func (s *Store) OpenSpan(blockID string) (*OpenSpan, error) {
+	var bootID string
+	var startWall int64
+	var lastSeen sql.NullInt64
+	err := s.db.QueryRow(`SELECT boot_id, start_wall, last_seen_wall FROM spans
+		WHERE block_id = ? AND end_mono IS NULL ORDER BY start_wall DESC LIMIT 1`, blockID).
+		Scan(&bootID, &startWall, &lastSeen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sp := &OpenSpan{BootID: bootID, StartWall: time.UnixMilli(startWall).UTC()}
+	if lastSeen.Valid {
+		t := time.UnixMilli(lastSeen.Int64).UTC()
+		sp.LastSeen = &t
+	}
+	return sp, nil
+}
+
+// Heartbeat records that a read observed the block's open span. It writes at
+// most once per heartbeatEvery, so the once-a-second Polybar poll does not
+// become a write per second.
+func (s *Store) Heartbeat(blockID string, now time.Time) error {
+	cutoff := now.Add(-heartbeatEvery).UnixMilli()
+	_, err := s.db.Exec(`UPDATE spans SET last_seen_wall = ?
+		WHERE block_id = ? AND end_mono IS NULL
+		  AND (last_seen_wall IS NULL OR last_seen_wall <= ?)`,
+		now.UnixMilli(), blockID, cutoff)
 	return err
 }
 

@@ -10,4 +10,4 @@ A **Span** records its wall time, its `CLOCK_MONOTONIC` reading and the machine'
 
 ## Consequences
 
-A duration is exact, but its position in wall time is approximate: the minutes of a span that straddles a suspend are attributed to the **Focus Block**'s start day. Across a reboot the monotonic clock resets and the delta is meaningless, so a span whose `boot_id` differs from the current one cannot be closed by measurement — the CLI asks for an explicit `pd end --at` instead of inventing a value.
+A duration is exact, but its position in wall time is approximate: the minutes of a span that straddles a suspend are attributed to the **Focus Block**'s start day. Across a reboot the monotonic clock resets and the delta is meaningless, so a span whose `boot_id` differs from the current one cannot be closed by measurement — ADR-0008 recovers it from the last read, and `pd end --at` remains for manual correction. The frozen clock is turned into an explicit **Pause** by ADR-0006.

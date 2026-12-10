@@ -126,6 +126,17 @@ func extractGlobals(args []string) (dbPath, cfgPath string, rest []string) {
 }
 
 func dispatch(a *app.App, args []string) error {
+	// Commands that act on a block must first settle one orphaned by a
+	// shutdown, or they would collide with a block that no longer exists
+	// (ADR-0008). Reads do this on their own; `end` keeps its explicit --at
+	// escape hatch instead of guessing the end time.
+	switch args[0] {
+	case "start", "pause", "resume", "toggle", "break":
+		if _, err := a.Recover(); err != nil {
+			return err
+		}
+	}
+
 	switch args[0] {
 	case "start":
 		return cmdStart(a, args[1:])
@@ -175,6 +186,9 @@ func cmdStart(a *app.App, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
 	}
+
+	// A block orphaned by a shutdown still holds the slot, but dispatch has
+	// already recovered it before this command runs (ADR-0008).
 
 	name := strings.TrimSpace(*project)
 	if *pick {
@@ -278,6 +292,12 @@ func cmdStatus(a *app.App, args []string) error {
 	asJSON := fs.Bool("json", false, "machine-readable state")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("%w: %v", errUsage, err)
+	}
+
+	// Polybar calls this every second: it is the cheapest place to notice a
+	// suspend and pause the block at the moment the machine slept.
+	if _, err := a.Reconcile(); err != nil {
+		return err
 	}
 
 	if *label {
@@ -456,6 +476,7 @@ func printConfig(cfg config.Config, dbPath string) {
 	fmt.Printf("database      %s\n", dbPath)
 	fmt.Printf("target        %d min\n", cfg.Target)
 	fmt.Printf("break_target  %d min\n", cfg.BreakTarget)
+	fmt.Printf("auto_advance  %t\n", cfg.AutoAdvance)
 	fmt.Printf("grid_days     %d\n", cfg.GridDays)
 	fmt.Printf("picker        %s\n", cfg.Picker)
 	fmt.Printf("notify        enabled=%t events=%s command=%q\n",
